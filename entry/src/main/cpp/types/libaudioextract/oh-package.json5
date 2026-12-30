@@ -1,0 +1,6 @@
+{
+  "name": "libaudioextract.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "从 MP4 无损提取 AAC 音轨为 M4A（AVCodec Kit）"
+}

@@ -1,0 +1,1 @@
+export const extractAudio: (srcPath: string, dstPath: string) => number;

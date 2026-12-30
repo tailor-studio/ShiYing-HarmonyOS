@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "抖音无水印下载器 鸿蒙版 entry 模块",
+  "main": "",
+  "author": "knightlsy",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "libaudioextract.so": "file:./src/main/cpp/types/libaudioextract"
+  }
+}
