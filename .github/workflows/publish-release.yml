@@ -1,0 +1,25 @@
+name: Publish v1.40.2 release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download HAP
+        run: |
+          curl -fL --retry 5 -o /tmp/project.zip "https://aka.doubaocdn.com/s/tRLIE6sgO5"
+          unzip -o /tmp/project.zip "ShiYing-v1.40.2-signed.hap" -d /tmp/assets
+          ls -l /tmp/assets/ShiYing-v1.40.2-signed.hap
+      - name: Create release and upload HAP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v1.40.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create v1.40.2 /tmp/assets/ShiYing-v1.40.2-signed.hap --repo "$GITHUB_REPOSITORY" --title "v1.40.2" --notes "v1.40.2"
+          gh release upload v1.40.2 /tmp/assets/ShiYing-v1.40.2-signed.hap --repo "$GITHUB_REPOSITORY" --clobber
