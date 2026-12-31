@@ -43,6 +43,17 @@ export enum TaskStatus {
   CANCELLED = 5
 }
 
+/** B 站合集 / 分P 里的一个分集 */
+export class BiliEpisode {
+  bvid: string = '';
+  cid: number = 0;
+  title: string = '';
+  coverUrl: string = '';
+  duration: number = 0;
+  width: number = 0;
+  height: number = 0;
+}
+
 export class ContentInfo {
   id: string = '';
   title: string = '';
@@ -74,6 +85,18 @@ export class ContentInfo {
   diggCount: number = 0;
   commentCount: number = 0;
   shareCount: number = 0;
+  /** B 站合集类型：'合集'（ugc_season）/ '分P'（pages）/ '' 表示不是合集 */
+  collectionKind: string = '';
+  /** 合集标题（分P 时为视频标题） */
+  collectionTitle: string = '';
+  /** 合集 / 分P 的全部分集，按顺序排列 */
+  collectionItems: BiliEpisode[] = [];
+  /** 当前解析的视频在 collectionItems 中的下标；-1 表示不在列表里 */
+  collectionCurrent: number = -1;
+
+  hasCollection(): boolean {
+    return this.collectionItems.length > 1;
+  }
 
   liveCount(): number {
     let n: number = 0;

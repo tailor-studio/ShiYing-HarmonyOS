@@ -1,9 +1,10 @@
 import { http } from '@kit.NetworkKit';
-import { ContentInfo, ContentType } from '../model/Models';
+import { BiliEpisode, ContentInfo, ContentType } from '../model/Models';
 import { httpRequest, HttpResult } from './HttpClient';
 import { LogStore } from '../common/LogStore';
 
 interface BiliOwner {
+  mid?: number | null;
   name?: string | null;
 }
 
@@ -20,6 +21,40 @@ interface BiliStat {
 
 interface BiliPage {
   cid?: number | null;
+  page?: number | null;
+  part?: string | null;
+  duration?: number | null;
+  dimension?: BiliDimension | null;
+}
+
+interface BiliArc {
+  pic?: string | null;
+  duration?: number | null;
+  title?: string | null;
+  dimension?: BiliDimension | null;
+}
+
+interface BiliUgcEpisode {
+  bvid?: string | null;
+  cid?: number | null;
+  aid?: number | null;
+  title?: string | null;
+  arc?: BiliArc | null;
+  pages?: BiliPage[] | null;
+}
+
+interface BiliUgcSection {
+  title?: string | null;
+  episodes?: BiliUgcEpisode[] | null;
+}
+
+interface BiliUgcSeason {
+  id?: number | null;
+  title?: string | null;
+  ep_count?: number | null;
+  mid?: number | null;
+  season_type?: number | null;
+  sections?: BiliUgcSection[] | null;
 }
 
 interface BiliData {
@@ -33,6 +68,7 @@ interface BiliData {
   dimension?: BiliDimension | null;
   stat?: BiliStat | null;
   pages?: BiliPage[] | null;
+  ugc_season?: BiliUgcSeason | null;
 }
 
 interface BiliViewResp {
@@ -259,17 +295,189 @@ export class BilibiliParser {
       info.shareCount = (data.stat.share !== undefined && data.stat.share !== null) ? data.stat.share : 0;
     }
 
-    let qn: number = 80;
-    if (qualityKey === '480') {
-      qn = 32;
-    } else if (qualityKey === '720') {
-      qn = 64;
-    } else if (qualityKey === 'auto') {
-      qn = 64;
-    }
+    // 合集（ugc_season）优先；没有合集时把多 P 视频的 pages 当作分P列表
+    this.fillCollection(info, data, canonical, cid);
 
+    const ok: boolean = await this.attachPlayUrls(info, canonical, cid, qualityKey);
+    if (!ok) {
+      return null;
+    }
+    return info;
+  }
+
+  /** 把 view 接口里的合集 / 分P 信息写入 info.collection* */
+  private fillCollection(info: ContentInfo, data: BiliData, canonical: string, cid: number): void {
+    const season: BiliUgcSeason | null | undefined = data.ugc_season;
+    if (season !== undefined && season !== null && season.sections !== undefined && season.sections !== null &&
+      this.isOwnerSeason(season, data)) {
+      const items: BiliEpisode[] = [];
+      for (let s = 0; s < season.sections.length; s++) {
+        const sec: BiliUgcSection = season.sections[s];
+        if (sec.episodes === undefined || sec.episodes === null) {
+          continue;
+        }
+        for (let i = 0; i < sec.episodes.length; i++) {
+          const raw: BiliUgcEpisode = sec.episodes[i];
+          const bv: string = (raw.bvid !== undefined && raw.bvid !== null) ? raw.bvid : '';
+          const epCid: number = (raw.cid !== undefined && raw.cid !== null) ? raw.cid : 0;
+          if (bv.length === 0 || epCid <= 0) {
+            continue;
+          }
+          const ep: BiliEpisode = new BiliEpisode();
+          ep.bvid = bv;
+          ep.cid = epCid;
+          let t: string = (raw.title !== undefined && raw.title !== null) ? raw.title : '';
+          if (raw.arc !== undefined && raw.arc !== null) {
+            if (t.length === 0 && raw.arc.title !== undefined && raw.arc.title !== null) {
+              t = raw.arc.title;
+            }
+            if (raw.arc.pic !== undefined && raw.arc.pic !== null) {
+              ep.coverUrl = raw.arc.pic.replace('http://', 'https://');
+            }
+            if (raw.arc.duration !== undefined && raw.arc.duration !== null) {
+              ep.duration = raw.arc.duration;
+            }
+            if (raw.arc.dimension !== undefined && raw.arc.dimension !== null) {
+              ep.width = raw.arc.dimension.width ?? 0;
+              ep.height = raw.arc.dimension.height ?? 0;
+            }
+          }
+          ep.title = t.length > 0 ? t : ('第 ' + (items.length + 1) + ' 集');
+          items.push(ep);
+        }
+      }
+      if (items.length > 1) {
+        info.collectionKind = '合集';
+        info.collectionTitle = (season.title !== undefined && season.title !== null && season.title.length > 0)
+          ? season.title : '合集';
+        info.collectionItems = items;
+        info.collectionCurrent = this.indexOfEpisode(items, canonical, cid);
+        LogStore.i('bili', '识别到合集「' + info.collectionTitle + '」共 ' + items.length + ' 集');
+        return;
+      }
+    }
+    // 分P：pages 多于 1 个时按分P 处理
+    if (data.pages !== undefined && data.pages !== null && data.pages.length > 1) {
+      const items: BiliEpisode[] = [];
+      for (let i = 0; i < data.pages.length; i++) {
+        const p: BiliPage = data.pages[i];
+        const pCid: number = (p.cid !== undefined && p.cid !== null) ? p.cid : 0;
+        if (pCid <= 0) {
+          continue;
+        }
+        const ep: BiliEpisode = new BiliEpisode();
+        ep.bvid = canonical;
+        ep.cid = pCid;
+        const part: string = (p.part !== undefined && p.part !== null) ? p.part.trim() : '';
+        ep.title = part.length > 0 ? ('P' + (i + 1) + ' ' + part) : ('P' + (i + 1));
+        ep.coverUrl = info.coverUrl;
+        ep.duration = (p.duration !== undefined && p.duration !== null) ? p.duration : 0;
+        if (p.dimension !== undefined && p.dimension !== null) {
+          ep.width = p.dimension.width ?? 0;
+          ep.height = p.dimension.height ?? 0;
+        }
+        items.push(ep);
+      }
+      if (items.length > 1) {
+        info.collectionKind = '分P';
+        info.collectionTitle = info.title;
+        info.collectionItems = items;
+        info.collectionCurrent = this.indexOfEpisode(items, canonical, cid);
+        LogStore.i('bili', '识别到分P 视频共 ' + items.length + ' P');
+      }
+    }
+  }
+
+  /**
+   * 只认 UP 主自己建的真实合集；像「bilibili入站必刷」这类官方活动合集的 mid 与 UP 主不一致，忽略。
+   */
+  private isOwnerSeason(season: BiliUgcSeason, data: BiliData): boolean {
+    const ownerMid: number = (data.owner !== undefined && data.owner !== null &&
+      data.owner.mid !== undefined && data.owner.mid !== null) ? data.owner.mid : 0;
+    const seasonMid: number = (season.mid !== undefined && season.mid !== null) ? season.mid : 0;
+    if (season.season_type !== undefined && season.season_type !== null && season.season_type === 0 &&
+      ownerMid > 0 && seasonMid > 0 && seasonMid !== ownerMid) {
+      LogStore.i('bili', '忽略官方活动合集「' + (season.title ?? '') + '」');
+      return false;
+    }
+    if (ownerMid > 0 && seasonMid > 0 && seasonMid !== ownerMid) {
+      return false;
+    }
+    return true;
+  }
+
+  private indexOfEpisode(items: BiliEpisode[], bvid: string, cid: number): number {
+    for (let i = 0; i < items.length; i++) {
+      if (cid > 0 && items[i].cid === cid) {
+        return i;
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].bvid === bvid) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private qnOf(qualityKey: string): number {
+    if (qualityKey === '480') {
+      return 32;
+    }
+    if (qualityKey === '720') {
+      return 64;
+    }
+    if (qualityKey === 'auto') {
+      return 64;
+    }
+    return 80;
+  }
+
+  /**
+   * 取某个分集的完整播放信息（供合集 / 分P 批量下载时按需解析）。
+   * 已知 bvid + cid 时只请求 playurl，不再请求 view。
+   */
+  async getEpisodeContent(ep: BiliEpisode, author: string, qualityKey: string): Promise<ContentInfo | null> {
+    let bvid: string = ep.bvid;
+    let cid: number = ep.cid;
+    if (bvid.length === 0) {
+      return null;
+    }
+    if (cid <= 0) {
+      const data: BiliData | null = await this.fetchView('bvid=' + encodeURIComponent(bvid), '');
+      if (data === null) {
+        return null;
+      }
+      if (data.cid !== undefined && data.cid !== null && data.cid > 0) {
+        cid = data.cid;
+      } else if (data.pages !== undefined && data.pages !== null && data.pages.length > 0 &&
+        data.pages[0].cid !== undefined && data.pages[0].cid !== null) {
+        cid = data.pages[0].cid;
+      }
+    }
+    if (cid <= 0) {
+      LogStore.w('bili', '分集没有 cid：' + bvid);
+      return null;
+    }
+    const info: ContentInfo = new ContentInfo();
+    info.platform = 'bilibili';
+    info.id = bvid;
+    info.title = ep.title.length > 0 ? ep.title : 'B站视频';
+    info.author = author.length > 0 ? author : '未知UP主';
+    info.coverUrl = ep.coverUrl;
+    info.duration = ep.duration;
+    info.width = ep.width;
+    info.height = ep.height;
+    info.type = ContentType.VIDEO;
+    const ok: boolean = await this.attachPlayUrls(info, bvid, cid, qualityKey);
+    return ok ? info : null;
+  }
+
+  /** 取合流 MP4 与 DASH 音频地址写入 info；拿不到可用视频流返回 false */
+  private async attachPlayUrls(info: ContentInfo, bvid: string, cid: number, qualityKey: string): Promise<boolean> {
+    const qn: number = this.qnOf(qualityKey);
     // 音视频合流 MP4（B 站未登录一般最高 480P/720P，实际以接口返回为准）
-    const videoData: BiliPlayData | null = await this.fetchPlay(canonical, cid, qn, false);
+    const videoData: BiliPlayData | null = await this.fetchPlay(bvid, cid, qn, false);
     const candidates: string[] = [];
     if (videoData !== null && videoData.durl !== undefined && videoData.durl !== null) {
       for (let i = 0; i < videoData.durl.length; i++) {
@@ -291,15 +499,15 @@ export class BilibiliParser {
       }
     }
     if (candidates.length === 0) {
-      LogStore.w('bili', '没有拿到可用视频流');
-      return null;
+      LogStore.w('bili', '没有拿到可用视频流：' + bvid + ' cid=' + cid);
+      return false;
     }
     info.type = ContentType.VIDEO;
     info.videoUrl = candidates[0];
     info.candidateUrls = candidates;
 
     // DASH 音频（AAC）：优先最高码率的 mp4a 音轨，单独下载音频时直接落盘为 .m4a
-    const dashData: BiliPlayData | null = await this.fetchPlay(canonical, cid, qn, true);
+    const dashData: BiliPlayData | null = await this.fetchPlay(bvid, cid, qn, true);
     const audioUrls: string[] = [];
     let bestBw: number = -1;
     if (dashData !== null && dashData.dash !== undefined && dashData.dash !== null &&
@@ -350,6 +558,6 @@ export class BilibiliParser {
       info.audioAuthor = info.author;
       LogStore.i('bili', 'B站解析成功：' + info.title.substring(0, 30) + '，视频流 ' + candidates.length + ' 条（音频走提取）');
     }
-    return info;
+    return true;
   }
 }

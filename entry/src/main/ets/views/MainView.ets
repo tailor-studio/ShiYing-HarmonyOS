@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { inputMethod } from '@kit.IMEKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
+  BiliEpisode,
   ContentInfo,
   ContentType,
   DownloadTask,
@@ -31,6 +32,11 @@ class TaskExtra {
   selected: number[] | null = null;
   kind: string = 'CONTENT';
   rawLink: string = '';
+  /** 合集 / 分P 任务：待解析的分集；info 为空时下载前按需解析播放地址 */
+  episode: BiliEpisode | null = null;
+  /** 合集整包任务：按顺序下载的所有分集（一个任务卡片，下完全部一起保存） */
+  episodes: BiliEpisode[] | null = null;
+  authorName: string = '';
 }
 
 class PendingInput {
@@ -58,6 +64,8 @@ export struct MainView {
   @State errorText: string = '';
   @State preview: ContentInfo | null = null;
   @State selectedImages: number[] = [];
+  /** 合集 / 分P 勾选的分集下标 */
+  @State collectionSelected: number[] = [];
   @State tasks: DownloadTask[] = [];
   @State recent: HistoryItem[] = [];
   @State stats: HistoryStats = new HistoryStats();
@@ -130,6 +138,7 @@ export struct MainView {
     if (this.preview !== null) {
       this.preview = null;
       this.selectedImages = [];
+      this.collectionSelected = [];
       this.errorText = '';
       return true;
     }
@@ -337,9 +346,16 @@ export struct MainView {
       }
       this.preview = info;
       this.selectedImages = [];
+      this.collectionSelected = [];
       if (info.type === ContentType.IMAGE_COLLECTION) {
         for (let i = 0; i < info.imageUrls.length; i++) {
           this.selectedImages.push(i);
+        }
+      }
+      if (info.hasCollection()) {
+        // 合集默认全选，可按需取消勾选
+        for (let i = 0; i < info.collectionItems.length; i++) {
+          this.collectionSelected.push(i);
         }
       }
       LogStore.i('ui', '解析成功(' + info.platform + '): ' + info.title.substring(0, 30));
@@ -458,6 +474,423 @@ export struct MainView {
     this.runTask(task);
   }
 
+  /* ------------------------------ 合集 / 分P ------------------------------ */
+
+  private resolveTail: Promise<void> = Promise.resolve();
+
+  /** 串行解析分集地址：避免一次点下载几十集时并发打爆接口被限流 */
+  private async resolveEpisodeSerial(ep: BiliEpisode, author: string): Promise<ContentInfo | null> {
+    const prev: Promise<void> = this.resolveTail;
+    let release: () => void = () => {
+    };
+    this.resolveTail = new Promise<void>((res: () => void) => {
+      release = res;
+    });
+    await prev;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const info: ContentInfo | null = await this.biliParser.getEpisodeContent(ep, author, SettingsService.saveQuality());
+          if (info !== null) {
+            return info;
+          }
+        } catch (e) {
+          LogStore.w('bili', '分集解析异常，重试 ' + (attempt + 1));
+        }
+        await new Promise<void>((res: () => void) => {
+          setTimeout(() => {
+            res();
+          }, 500);
+        });
+      }
+      return null;
+    } finally {
+      release();
+    }
+  }
+
+  /** 给合集里的某集单独建一个下载任务（播放地址在 runTask 里按需解析） */
+  startEpisodeDownload(coll: ContentInfo, ep: BiliEpisode, idx: number, kind: string): void {
+    this.seq++;
+    const isAudio: boolean = kind === 'AUDIO';
+    const title: string = isAudio ? ('音频 · ' + ep.title) : ep.title;
+    const task: DownloadTask = new DownloadTask('task_' + Date.now() + '_' + this.seq, title);
+    task.type = isAudio ? ContentType.AUDIO : ContentType.VIDEO;
+    task.kind = kind;
+    task.coverUrl = ep.coverUrl;
+    task.author = coll.author;
+    task.contentId = isAudio ? (ep.bvid + '#audio') : ep.bvid;
+    task.originalUrl = 'https://www.bilibili.com/video/' + ep.bvid;
+    task.totalFiles = 1;
+    task.status = TaskStatus.PENDING;
+    const extra: TaskExtra = new TaskExtra();
+    extra.info = null;
+    extra.episode = ep;
+    extra.authorName = coll.author;
+    extra.kind = kind;
+    extra.rawLink = task.originalUrl;
+    this.extras.set(task.id, extra);
+    this.tasks = [task].concat(this.tasks);
+    this.runTask(task);
+    if (idx < 0) {
+      LogStore.w('ui', '分集下标异常');
+    }
+  }
+
+  /**
+   * 合集整包下载：把所选的若干集合并成【一个】下载任务，
+   * 依次下载完后在任务卡片上一次性「保存至图库」或「导出」，不用一集一集保存。
+   */
+  private startCollectionDownload(coll: ContentInfo, indices: number[], kind: string): void {
+    const items: BiliEpisode[] = coll.collectionItems;
+    const eps: BiliEpisode[] = [];
+    for (let k = 0; k < indices.length; k++) {
+      const idx: number = indices[k];
+      if (idx < 0 || idx >= items.length) {
+        continue;
+      }
+      eps.push(items[idx]);
+    }
+    if (eps.length === 0) {
+      this.onToast('先勾选要下载的分集');
+      return;
+    }
+    this.seq++;
+    const isAudio: boolean = kind === 'AUDIO';
+    const kindTag: string = isAudio ? 'COLLECTION_AUDIO' : 'COLLECTION';
+    const title: string = (isAudio ? '合集音频 · ' : '合集 · ') + coll.collectionTitle + '（' + eps.length + ' 集）';
+    const task: DownloadTask = new DownloadTask('task_' + Date.now() + '_' + this.seq, title);
+    task.type = isAudio ? ContentType.AUDIO : ContentType.VIDEO;
+    task.kind = kindTag;
+    task.coverUrl = coll.coverUrl;
+    task.author = coll.author;
+    task.contentId = 'coll_' + (isAudio ? 'audio_' : '') + coll.id + '_' + Date.now();
+    task.originalUrl = 'https://www.bilibili.com/video/' + coll.id;
+    task.totalFiles = eps.length;
+    task.status = TaskStatus.PENDING;
+    const extra: TaskExtra = new TaskExtra();
+    extra.info = coll;
+    extra.episodes = eps;
+    extra.authorName = coll.author;
+    extra.kind = kindTag;
+    extra.rawLink = task.originalUrl;
+    this.extras.set(task.id, extra);
+    this.tasks = [task].concat(this.tasks);
+    this.runTask(task);
+    this.onToast('已加入 ' + (isAudio ? '合集音频' : '合集') + '任务（共 ' + eps.length + ' 集），全部下完可一次性保存');
+  }
+
+  /**
+   * 合集整包任务：多集并行下载（并发数 = 同时下载数设置，默认 5），
+   * 每集是内部子任务，完成后合并到同一个任务卡片上一次保存。
+   */
+  private async runCollectionTask(task: DownloadTask, extra: TaskExtra, kind: string,
+    outcome: DownloadOutcome): Promise<DownloadOutcome> {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    const eps: BiliEpisode[] | null = extra.episodes;
+    if (eps === null || eps.length === 0) {
+      outcome.error = '没有可下载的分集';
+      return outcome;
+    }
+    const total: number = eps.length;
+    const author: string = extra.authorName.length > 0 ? extra.authorName
+      : (extra.info !== null ? extra.info.author : '');
+    let limit: number = SettingsService.loadDownload().concurrency;
+    if (limit < 1) {
+      limit = 1;
+    }
+    if (limit > 8) {
+      limit = 8;
+    }
+    const workerCount: number = Math.min(limit, total);
+    task.totalFiles = total;
+    task.doneFiles = 0;
+    task.progress = 0;
+    task.status = TaskStatus.DOWNLOADING;
+    task.startedAt = Date.now();
+
+    const prog: number[] = [];
+    const bytes: number[] = [];
+    const totals: number[] = [];
+    for (let i = 0; i < total; i++) {
+      prog.push(0);
+      bytes.push(0);
+      totals.push(0);
+    }
+    let done: number = 0;
+    let failed: number = 0;
+    let nextIdx: number = 0;
+    let lastT: number = 0;
+    let lastB: number = 0;
+    let curSpeed: number = 0;
+    const collected: string[] = [];
+    const children: DownloadTask[] = [];
+    DownloadManager.setChildren(task.id, children);
+
+    const sleep = (ms: number): Promise<void> => new Promise<void>((res: () => void) => {
+      setTimeout(() => {
+        res();
+      }, ms);
+    });
+
+    const recompute = (): void => {
+      let sumP: number = 0;
+      let sumB: number = 0;
+      let knownTotal: number = 0;
+      let knownCount: number = 0;
+      for (let i = 0; i < total; i++) {
+        sumP += prog[i];
+        sumB += bytes[i];
+        if (totals[i] > 0) {
+          knownTotal += totals[i];
+          knownCount++;
+        }
+      }
+      let estTotal: number = 0;
+      if (knownCount > 0) {
+        estTotal = knownTotal + (total - knownCount) * (knownTotal / knownCount);
+      }
+      const now: number = Date.now();
+      if (lastT > 0 && now > lastT && sumB >= lastB) {
+        const inst: number = (sumB - lastB) * 1000 / (now - lastT);
+        curSpeed = curSpeed > 0 ? Math.floor(curSpeed * 0.6 + inst * 0.4) : Math.floor(inst);
+      }
+      lastT = now;
+      lastB = sumB;
+      task.downloadedBytes = sumB;
+      task.totalBytes = Math.round(estTotal);
+      task.speedBytesPerSec = curSpeed;
+      task.etaSeconds = (curSpeed > 0 && estTotal > sumB) ? Math.ceil((estTotal - sumB) / curSpeed) : -1;
+      task.progress = sumP / total;
+      task.doneFiles = done;
+      this.uiTick();
+    };
+
+    const waitIfPaused = async (): Promise<void> => {
+      while (task.status === TaskStatus.PAUSED && !task.cancelled) {
+        await sleep(300);
+      }
+    };
+
+    const worker = async (): Promise<void> => {
+      while (!task.cancelled) {
+        await waitIfPaused();
+        if (task.cancelled) {
+          return;
+        }
+        const k: number = nextIdx;
+        nextIdx++;
+        if (k >= total) {
+          return;
+        }
+        const ep: BiliEpisode = eps[k];
+        const info: ContentInfo | null = await this.resolveEpisodeSerial(ep, author);
+        if (task.cancelled) {
+          return;
+        }
+        await waitIfPaused();
+        if (task.cancelled) {
+          return;
+        }
+        if (info === null) {
+          failed++;
+          prog[k] = 1;
+          LogStore.w('dl', '合集第 ' + (k + 1) + ' 集解析失败：' + ep.title.substring(0, 20));
+          recompute();
+          continue;
+        }
+        const child: DownloadTask = new DownloadTask(task.id + '#p' + k, ep.title);
+        child.type = kind === 'AUDIO' ? ContentType.AUDIO : ContentType.VIDEO;
+        child.kind = kind;
+        child.totalFiles = 1;
+        children.push(child);
+        const onChild = (): void => {
+          prog[k] = child.progress;
+          bytes[k] = child.downloadedBytes;
+          if (child.totalBytes > 0) {
+            totals[k] = child.totalBytes;
+          }
+          recompute();
+        };
+        let subOutcome: DownloadOutcome = new DownloadOutcome();
+        try {
+          subOutcome = await DownloadManager.download(ctx, info, child, onChild, null, kind);
+        } catch (e) {
+          subOutcome.ok = false;
+          subOutcome.error = '下载异常';
+          LogStore.e('dl', '合集分集下载异常: ' + JSON.stringify(e));
+        }
+        if (task.cancelled) {
+          return;
+        }
+        if (subOutcome.ok && child.savedPaths.length > 0) {
+          for (let i = 0; i < child.savedPaths.length; i++) {
+            collected.push(child.savedPaths[i]);
+          }
+          done++;
+          prog[k] = 1;
+          if (child.totalBytes > 0) {
+            totals[k] = child.totalBytes;
+          }
+          if (child.downloadedBytes > bytes[k]) {
+            bytes[k] = child.downloadedBytes;
+          }
+          LogStore.i('dl', '合集进度 ' + done + '/' + total + '：' + ep.title.substring(0, 20));
+        } else {
+          failed++;
+          prog[k] = 1;
+          LogStore.w('dl', '合集第 ' + (k + 1) + ' 集下载失败：' + subOutcome.error);
+        }
+        recompute();
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(worker());
+    }
+    LogStore.i('dl', '合集任务开始：' + total + ' 集，并发 ' + workerCount + ' 集同时下载');
+    await Promise.all(workers);
+    if (task.cancelled) {
+      for (let i = 0; i < children.length; i++) {
+        const c: DownloadTask = children[i];
+        if (c.status === TaskStatus.DOWNLOADING || c.status === TaskStatus.PAUSED || c.status === TaskStatus.PENDING) {
+          await DownloadManager.cancel(c);
+        }
+      }
+    }
+    DownloadManager.clearChildren(task.id);
+    task.savedPaths = collected;
+    task.speedBytesPerSec = 0;
+    task.etaSeconds = -1;
+    if (task.cancelled) {
+      outcome.ok = false;
+      outcome.error = '已取消';
+      return outcome;
+    }
+    outcome.ok = done > 0;
+    outcome.paths = collected.slice();
+    if (!outcome.ok) {
+      outcome.error = '合集全部下载失败';
+    } else if (failed > 0) {
+      task.errorMessage = '有 ' + failed + ' 集失败，可点重试重新下载';
+      LogStore.w('dl', '合集部分完成：成功 ' + done + ' 集，失败 ' + failed + ' 集');
+    }
+    return outcome;
+  }
+
+  private downloadOneEpisode(idx: number): void {
+    const info: ContentInfo | null = this.preview;
+    if (info === null || idx < 0 || idx >= info.collectionItems.length) {
+      return;
+    }
+    const ep: BiliEpisode = info.collectionItems[idx];
+    this.onToast('已单独加入：' + ep.title);
+    this.startEpisodeDownload(info, ep, idx, 'CONTENT');
+  }
+
+  private isCollSelected(i: number): boolean {
+    return this.collectionSelected.includes(i);
+  }
+
+  private toggleColl(i: number): void {
+    if (this.collectionSelected.includes(i)) {
+      this.collectionSelected = this.collectionSelected.filter((x: number) => x !== i);
+    } else {
+      this.collectionSelected = this.collectionSelected.concat([i]).sort((a: number, b: number) => a - b);
+    }
+  }
+
+  private toggleCollAll(): void {
+    const info: ContentInfo | null = this.preview;
+    if (info === null) {
+      return;
+    }
+    if (this.collectionSelected.length === info.collectionItems.length) {
+      this.collectionSelected = [];
+      return;
+    }
+    const all: number[] = [];
+    for (let i = 0; i < info.collectionItems.length; i++) {
+      all.push(i);
+    }
+    this.collectionSelected = all;
+  }
+
+  /** 下载所选分集的音频 */
+  private downloadCollectionAudio(): void {
+    const info: ContentInfo | null = this.preview;
+    if (info === null || !info.hasCollection()) {
+      return;
+    }
+    if (this.collectionSelected.length === 0) {
+      this.onToast('先勾选要下载的分集');
+      return;
+    }
+    this.startCollectionDownload(info, this.collectionSelected.slice(), 'AUDIO');
+  }
+
+  /** 主按钮文字：合集时显示「下载合集 (N)」或「下载已选 (N)」 */
+  private primaryBtnLabel(): string {
+    const info: ContentInfo | null = this.preview;
+    if (info === null) {
+      return '下载视频';
+    }
+    if (info.type === ContentType.IMAGE_COLLECTION) {
+      return '下载已选';
+    }
+    if (info.hasCollection()) {
+      return '下载合集 (' + this.collectionSelected.length + ')';
+    }
+    return '下载视频';
+  }
+
+  private primaryBtnEnabled(): boolean {
+    const info: ContentInfo | null = this.preview;
+    if (info === null) {
+      return false;
+    }
+    if (info.type === ContentType.IMAGE_COLLECTION) {
+      return this.selectedImages.length > 0;
+    }
+    if (info.hasCollection()) {
+      return this.collectionSelected.length > 0;
+    }
+    return info.type === ContentType.VIDEO;
+  }
+
+  private collectionSummary(): string {
+    const info: ContentInfo | null = this.preview;
+    if (info === null || !info.hasCollection()) {
+      return '';
+    }
+    return info.collectionKind + ' · ' + info.collectionTitle;
+  }
+
+  private collectionListHeight(): number {
+    const info: ContentInfo | null = this.preview;
+    if (info === null) {
+      return 0;
+    }
+    const h: number = info.collectionItems.length * 52;
+    return h > 260 ? 260 : (h < 52 ? 52 : h);
+  }
+
+  private collItems(): BiliEpisode[] {
+    const info: ContentInfo | null = this.preview;
+    return info === null ? [] : info.collectionItems;
+  }
+
+  private collCount(): number {
+    const info: ContentInfo | null = this.preview;
+    return info === null ? 0 : info.collectionItems.length;
+  }
+
+  private collCurrent(): number {
+    const info: ContentInfo | null = this.preview;
+    return info === null ? -1 : info.collectionCurrent;
+  }
+
   private uiTick(): void {
     const now: number = Date.now();
     if (now - this.lastUiUpdate > 120) {
@@ -468,7 +901,29 @@ export struct MainView {
 
   async runTask(task: DownloadTask): Promise<void> {
     const extra: TaskExtra | undefined = this.extras.get(task.id);
-    if (extra === undefined || extra.info === null) {
+    if (extra === undefined || (extra.info === null && extra.episode === null)) {
+      task.status = TaskStatus.FAILED;
+      task.errorMessage = '任务信息丢失';
+      this.tasks = this.tasks.slice();
+      return;
+    }
+    // 合集 / 分P：下载前才解析该分集的播放地址（地址有时效，按需取最稳妥）
+    if (extra.info === null && extra.episode !== null) {
+      const resolved: ContentInfo | null = await this.resolveEpisodeSerial(extra.episode, extra.authorName);
+      if (task.cancelled) {
+        task.status = TaskStatus.CANCELLED;
+        return;
+      }
+      if (resolved === null) {
+        task.status = TaskStatus.FAILED;
+        task.errorMessage = '分集播放地址解析失败，可点「重试」';
+        this.onToast('「' + extra.episode.title + '」解析失败');
+        this.tasks = this.tasks.slice();
+        return;
+      }
+      extra.info = resolved;
+    }
+    if (extra.info === null) {
       task.status = TaskStatus.FAILED;
       task.errorMessage = '任务信息丢失';
       this.tasks = this.tasks.slice();
@@ -476,11 +931,17 @@ export struct MainView {
     }
     const info: ContentInfo = extra.info;
     const ctx = getContext(this) as common.UIAbilityContext;
+    const isCollectionTask: boolean = extra.kind === 'COLLECTION' || extra.kind === 'COLLECTION_AUDIO';
     let outcome: DownloadOutcome = new DownloadOutcome();
     try {
-      outcome = await DownloadManager.download(ctx, info, task, () => {
-        this.uiTick();
-      }, extra.selected, extra.kind);
+      if (isCollectionTask) {
+        outcome = await this.runCollectionTask(task, extra,
+          extra.kind === 'COLLECTION_AUDIO' ? 'AUDIO' : 'CONTENT', outcome);
+      } else {
+        outcome = await DownloadManager.download(ctx, info, task, () => {
+          this.uiTick();
+        }, extra.selected, extra.kind);
+      }
     } catch (e) {
       outcome.ok = false;
       outcome.error = '下载异常';
@@ -497,12 +958,18 @@ export struct MainView {
     if (outcome.ok && task.savedPaths.length > 0) {
       task.status = TaskStatus.COMPLETED;
       task.progress = 1;
-      task.doneFiles = task.totalFiles;
+      if (!isCollectionTask) {
+        task.doneFiles = task.totalFiles;
+      }
       task.speedBytesPerSec = 0;
       task.etaSeconds = -1;
       this.saveHistory(task, info, extra);
-      if (task.kind === 'AUDIO') {
+      if (task.errorMessage.length > 0) {
+        this.onToast('下载完成 ' + task.savedPaths.length + ' 个文件（' + task.errorMessage + '）');
+      } else if (task.kind === 'AUDIO' || task.kind === 'COLLECTION_AUDIO') {
         this.onToast('音频下载完成，点「导出」保存到文件管理（导出后自动清理缓存）');
+      } else if (isCollectionTask) {
+        this.onToast('合集全部下载完成，点「保存至相册」一次性保存全部（保存后自动删除任务并清理缓存）');
       } else {
         this.onToast('下载完成，点「保存至相册」（保存后自动删除任务并清理缓存）');
       }
@@ -589,7 +1056,7 @@ export struct MainView {
 
   async onRetry(task: DownloadTask): Promise<void> {
     const extra: TaskExtra | undefined = this.extras.get(task.id);
-    if (extra === undefined || extra.info === null) {
+    if (extra === undefined || (extra.info === null && extra.episode === null)) {
       if (task.originalUrl.length > 0) {
         this.inputUrl = task.originalUrl;
         this.onToast('正在重新解析…');
@@ -599,6 +1066,12 @@ export struct MainView {
         }
       }
       return;
+    }
+    // 合集重试时先清掉上次已下好的文件，避免重复占空间
+    if ((task.kind === 'COLLECTION' || task.kind === 'COLLECTION_AUDIO') && task.savedPaths.length > 0) {
+      DownloadManager.deleteFiles(task.savedPaths);
+      HistoryStore.removeFiles(task.contentId, task.savedPaths);
+      this.refreshHistory();
     }
     task.status = TaskStatus.PENDING;
     task.errorMessage = '';
@@ -730,6 +1203,12 @@ export struct MainView {
       const total: number = info.imageUrls.length;
       const sel: number[] | null = this.selectedImages.length === total ? null : this.selectedImages.slice();
       this.startDownload(info, sel, 'CONTENT');
+    } else if (info.hasCollection()) {
+      if (this.collectionSelected.length === 0) {
+        this.onToast('先勾选要下载的分集');
+        return;
+      }
+      this.startCollectionDownload(info, this.collectionSelected.slice(), 'CONTENT');
     } else {
       this.startDownload(info, null, 'CONTENT');
     }
@@ -789,7 +1268,11 @@ export struct MainView {
       return t.errorMessage.length > 0 ? t.errorMessage : '下载失败';
     }
     if (t.status === TaskStatus.COMPLETED) {
-      return '已完成 · ' + t.savedPaths.length + ' 个文件';
+      let s: string = '已完成 · ' + t.savedPaths.length + ' 个文件';
+      if (t.errorMessage.length > 0) {
+        s += ' · ' + t.errorMessage;
+      }
+      return s;
     }
     if (t.status === TaskStatus.PAUSED) {
       return '已暂停 · ' + Math.floor(t.progress * 100) + '%';
@@ -837,7 +1320,11 @@ export struct MainView {
 
   private recentBadge(h: HistoryItem): string {
     let label: string = '视频';
-    if (h.kind === 'AUDIO') {
+    if (h.kind === 'COLLECTION') {
+      label = '合集';
+    } else if (h.kind === 'COLLECTION_AUDIO') {
+      label = '合集音频';
+    } else if (h.kind === 'AUDIO') {
       label = '音频';
     } else if (h.kind === 'COVER') {
       label = '封面';
@@ -885,9 +1372,13 @@ export struct MainView {
       return '';
     }
     if (info.platform === 'bilibili') {
-      return '音频：「下载音频」默认保存最高码率 AAC 音轨' +
+      let s: string = '音频：「下载音频」默认保存最高码率 AAC 音轨' +
         (info.audioBitrateKbps > 0 ? ('（' + info.audioBitrateKbps + ' kbps）') : '') +
         '；视频为音视频合流 MP4';
+      if (info.hasCollection()) {
+        s += '。「下载音频」只取当前视频，合集音频用上方「下载所选音频」';
+      }
+      return s;
     }
     return '音频：「下载音频」优先提取视频原声（不跟随视频画质），失败时回退背景音乐';
   }
@@ -1012,6 +1503,7 @@ export struct MainView {
             .onClick(() => {
               this.inputUrl = '';
               this.preview = null;
+              this.collectionSelected = [];
               this.errorText = '';
               this.clipboardHint = '';
             })
@@ -1199,6 +1691,10 @@ export struct MainView {
       .width('100%')
       .margin({ top: 6 })
 
+      if (this.preview !== null && this.preview.hasCollection()) {
+        this.collectionSection()
+      }
+
       if (this.preview !== null && this.preview.type === ContentType.IMAGE_COLLECTION) {
         Row() {
           Text('选择要保存的图片')
@@ -1277,8 +1773,7 @@ export struct MainView {
       })
 
       Row({ space: 8 }) {
-        Button(this.preview !== null && this.preview.type === ContentType.IMAGE_COLLECTION
-          ? '下载已选' : '下载视频')
+        Button(this.primaryBtnLabel())
           .height(50)
           .layoutWeight(1)
           .fontSize(14)
@@ -1287,7 +1782,7 @@ export struct MainView {
           .backgroundColor(this.pal().accent)
           .borderRadius(25)
           .padding({ left: 0, right: 0 })
-          .enabled(this.preview !== null && (this.preview.type === ContentType.VIDEO || this.selectedImages.length > 0))
+          .enabled(this.primaryBtnEnabled())
           .onClick(() => {
             this.downloadPreviewContent();
           })
@@ -1361,6 +1856,133 @@ export struct MainView {
     .border({ width: 1, color: this.pal().line })
     .borderRadius(22)
     .margin({ top: 14 })
+  }
+
+  @Builder
+  collectionSection() {
+    Column() {
+      Row() {
+        Text(this.collectionSummary())
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.pal().text)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text('已选 ' + this.collectionSelected.length + '/' + this.collCount())
+          .fontSize(11)
+          .fontColor(this.pal().sub)
+          .margin({ left: 8 })
+        Text(this.collectionSelected.length === this.collCount() ? '取消全选' : '全选')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().accent)
+          .padding({ left: 10, top: 4, bottom: 4 })
+          .onClick(() => {
+            this.toggleCollAll();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .margin({ bottom: 10 })
+
+      List({ space: 6 }) {
+        ForEach(this.collItems(), (ep: BiliEpisode, idx: number) => {
+          ListItem() {
+            Row() {
+              Text(this.isCollSelected(idx) ? '✓' : (idx + 1).toString())
+                .fontSize(11)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.isCollSelected(idx) ? this.pal().onAccent : this.pal().sub)
+                .width(26)
+                .height(26)
+                .textAlign(TextAlign.Center)
+                .backgroundColor(this.isCollSelected(idx) ? this.pal().accent : this.pal().surfaceAlt)
+                .border({ width: 1, color: this.isCollSelected(idx) ? this.pal().accent : this.pal().line })
+                .borderRadius(13)
+              Text(ep.title)
+                .fontSize(12)
+                .fontWeight(this.isCollSelected(idx) ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.isCollSelected(idx) ? this.pal().text : this.pal().sub)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+                .margin({ left: 10 })
+              if (idx === this.collCurrent()) {
+                Text('当前')
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.pal().accent)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .backgroundColor(this.pal().accentSoft)
+                  .borderRadius(8)
+                  .margin({ left: 6 })
+              }
+              if (ep.duration > 0) {
+                Text(formatDuration(ep.duration))
+                  .fontSize(11)
+                  .fontColor(this.pal().faint)
+                  .margin({ left: 8 })
+              }
+              Text('↓')
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.pal().accent)
+                .width(28)
+                .height(28)
+                .textAlign(TextAlign.Center)
+                .backgroundColor(this.pal().accentSoft)
+                .borderRadius(14)
+                .margin({ left: 6 })
+                .onClick(() => {
+                  this.downloadOneEpisode(idx);
+                })
+            }
+            .width('100%')
+            .height(46)
+            .padding({ left: 8, right: 8 })
+            .backgroundColor(this.pal().surface)
+            .borderRadius(12)
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.toggleColl(idx);
+            })
+          }
+        }, (ep: BiliEpisode, idx: number) => idx + '_' + ep.bvid + '_' + (this.isCollSelected(idx) ? '1' : '0') +
+          '_' + (idx === this.collCurrent() ? 'c' : ''))
+      }
+      .width('100%')
+      .height(this.collectionListHeight())
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+
+      Row() {
+        Text('勾选集数后「下载合集」合成一个任务，下完一次保存；点 ↓ 单独下载该集')
+          .fontSize(11)
+          .fontColor(this.pal().faint)
+          .layoutWeight(1)
+        Text('下载所选音频')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().accent)
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .backgroundColor(this.pal().accentSoft)
+          .borderRadius(14)
+          .margin({ left: 8 })
+          .onClick(() => {
+            this.downloadCollectionAudio();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .margin({ top: 10 })
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor(this.pal().surfaceAlt)
+    .border({ width: 1, color: this.pal().line })
+    .borderRadius(16)
+    .margin({ top: 12 })
   }
 
   @Builder

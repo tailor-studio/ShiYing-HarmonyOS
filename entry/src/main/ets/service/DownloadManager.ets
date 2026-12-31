@@ -39,6 +39,16 @@ export class DownloadManager {
   private static speedLastBytes: Map<string, number> = new Map<string, number>();
   /** 同时进行的任务数控制 */
   private static runningCount: number = 0;
+  /** 合集整包任务的子下载（parent.id → 各分集子任务），让暂停/继续/取消能作用到每一集并发下载 */
+  private static children: Map<string, DownloadTask[]> = new Map<string, DownloadTask[]>();
+
+  static setChildren(parentId: string, kids: DownloadTask[]): void {
+    DownloadManager.children.set(parentId, kids);
+  }
+
+  static clearChildren(parentId: string): void {
+    DownloadManager.children.delete(parentId);
+  }
 
   private static async acquireSlot(): Promise<void> {
     const limit: number = SettingsService.loadDownload().concurrency;
@@ -59,6 +69,15 @@ export class DownloadManager {
   }
 
   static pause(task: DownloadTask): void {
+    const kids: DownloadTask[] | undefined = DownloadManager.children.get(task.id);
+    if (kids !== undefined) {
+      for (let i = 0; i < kids.length; i++) {
+        DownloadManager.pause(kids[i]);
+      }
+      task.status = TaskStatus.PAUSED;
+      LogStore.i('dl', '暂停合集任务: ' + task.title);
+      return;
+    }
     const dt: request.DownloadTask | undefined = DownloadManager.active.get(task.id);
     if (dt !== undefined) {
       try {
@@ -73,6 +92,15 @@ export class DownloadManager {
   }
 
   static resume(task: DownloadTask): void {
+    const kids: DownloadTask[] | undefined = DownloadManager.children.get(task.id);
+    if (kids !== undefined) {
+      for (let i = 0; i < kids.length; i++) {
+        DownloadManager.resume(kids[i]);
+      }
+      task.status = TaskStatus.DOWNLOADING;
+      LogStore.i('dl', '继续合集任务: ' + task.title);
+      return;
+    }
     const dt: request.DownloadTask | undefined = DownloadManager.active.get(task.id);
     if (dt !== undefined) {
       try {
@@ -89,6 +117,14 @@ export class DownloadManager {
   /** 用户点删除：先打标记，再中止底层任务 */
   static async cancel(task: DownloadTask): Promise<void> {
     task.cancelled = true;
+    const kids: DownloadTask[] | undefined = DownloadManager.children.get(task.id);
+    if (kids !== undefined) {
+      for (let i = 0; i < kids.length; i++) {
+        await DownloadManager.cancel(kids[i]);
+      }
+      LogStore.w('dl', '已中止合集任务: ' + task.title);
+      return;
+    }
     const dt: request.DownloadTask | undefined = DownloadManager.active.get(task.id);
     if (dt !== undefined) {
       try {
